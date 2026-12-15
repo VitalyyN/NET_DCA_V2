@@ -231,6 +231,8 @@ def read_tracked_grid_order(qp, number):
     order = qp.GetOrderByClassNumber(CLASS, number)['data']
     if order is None:
         order = qp.GetConfirmedUnfilledCancellation(number)['data']
+        if order is None and qp.GetConfirmedMissingCancelOrder(number)['data'] is True:
+            return None  # Verified absent twice; its terminal status is still unknown.
     if not isinstance(order, dict):
         detail = 'QUIK не вернул заявку'
     elif str(order.get('order_num')) != number:
@@ -272,6 +274,9 @@ def completed_grid_level(qp):
         if number in active:
             continue  # A partial fill retains its active order and remaining quantity.
         order = read_tracked_grid_order(qp, number)
+        if order is None:
+            grid_order_numbers.remove(number)
+            continue
         flags = int(order['flags'])
         if flags & 1:
             continue  # A stale active snapshot is not proof of execution.

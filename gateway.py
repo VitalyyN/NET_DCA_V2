@@ -135,13 +135,19 @@ class Engine:
         watermark = self.registry.sequence
         response = self._call('get_active_orders', profile)
         seen = {str(order['order_num']) for order in response['data']}
+        pending_cancel = self.registry.pending_cancel_orders(profile)
+        retain = set()
         for known in self.registry.active(profile):
-            if str(known['order_num']) not in seen:
+            number = str(known['order_num'])
+            if number not in seen:
                 # Absence from a filtered table is not a cancellation receipt.
-                order = self.verify_order(dict(order_num=known['order_num']),profile)
+                order = self.verify_order(dict(order_num=number), profile, allow_missing=number in pending_cancel)
+                if order is None:
+                    retain.add(number)
+                    continue
                 if int(order['flags']) & 1:
                     response['data'].append(order)
-        self.registry.snapshot(response['data'], profile, self._profiles(), watermark)
+        self.registry.snapshot(response['data'], profile, self._profiles(), watermark, retain=retain)
         self.last_snapshot[profile['bot_id']] = time.monotonic()
         with self.event_lock:
             waiting = list(self.pending_trades)
@@ -153,7 +159,7 @@ class Engine:
         for trade in self._call('get_recent_trades', profile)['data']:
             self.registry.on_trade(trade)
 
-    def verify_order(self, transaction, profile):
+    def verify_order(self, transaction, profile, *, allow_missing=False):
         number = transaction['order_num']
         if not number:
             raise TransactionUncertain(dict(error='Accepted order has no order number; new orders blocked'))
@@ -161,6 +167,8 @@ class Engine:
         deadline = time.monotonic()+2
         while order is None:
             value = self._call('get_order_by_number',profile['class_code']+'|'+str(number))['data']
+            if allow_missing and value is None:
+                return None
             if isinstance(value,dict) and str(value.get('order_num')) == str(number):
                 order = value
                 break
@@ -310,7 +318,10 @@ class Engine:
                         or self.registry.owner(number) != profile['bot_id']):
                     continue
                 value = self._call('get_order_by_number', f"{target['class_code']}|{number}")['data']
-                if not (isinstance(value, dict) and str(value.get('order_num')) == number
+                if value is None:
+                    if number not in self.registry.pending_cancel_orders(target):
+                        continue
+                elif not (isinstance(value, dict) and str(value.get('order_num')) == number
                         and matches(value, target) and self._valid_recovery_order(value)
                         and not int(value['flags']) & 1):
                     continue
@@ -334,6 +345,8 @@ class Engine:
                             quik_connected=True, outcome='unknown')
             if terminal_order is not None:
                 evidence['terminal_order'] = terminal_order
+            elif not is_new:
+                evidence['missing_cancel_order'] = row['order_num']
             with self.event_lock:
                 if self.reconcile_generation != generation or self.registry.sequence != watermark:
                     continue
@@ -359,7 +372,7 @@ class Engine:
         terminal = evidence.get('terminal_order')
         signature = (leg, row['state'], row['request'], row['reply'], position,
                      sorted(order_state(order) for order in evidence['active_orders']),
-                     order_state(terminal) if terminal else None)
+                     order_state(terminal) if terminal else evidence.get('missing_cancel_order'))
         gid = row['gid']
         observed_at = self.recovery_clock()
         earlier = previous.get(gid)
@@ -439,17 +452,21 @@ class Engine:
             self.retire_checks.pop(profile['bot_id'], None)
         self._call('set_event_filters', list(self._profiles().values()))
         self.refresh(profile)
-        while True:
-            missing = self.registry.missing_orders(profile['bot_id'])
-            if not missing:
-                break
-            for transaction in missing:
-                self.verify_order(transaction,profile)
         self.refresh_trades(profile)
         if self.registry.unresolved(profile['bot_id']):
             reconciled.extend(self.reconcile_old_unknown_orders(profile))
         else:
             self.recovery_snapshots.pop(profile['bot_id'], None)
+        while True:
+            pending_cancel = self.registry.pending_cancel_orders(profile)
+            missing = self.registry.missing_orders(profile['bot_id'])
+            if not missing:
+                break
+            for transaction in missing:
+                if transaction['order_num'] not in pending_cancel:
+                    self.verify_order(transaction,profile)
+            if all(transaction['order_num'] in pending_cancel for transaction in missing):
+                break
         return dict(
             foreign_active_orders=len(self.registry.active(profile, owned=False)),
             unresolved_transactions=self.registry.unresolved(profile['bot_id']),
@@ -560,6 +577,10 @@ class Engine:
             if order is not None:
                 LOGGER.info('Using saved QUIK unfilled cancellation: bot=%s order=%s', profile['bot_id'], data)
             return order
+        if cmd == 'GatewayConfirmedMissingCancelOrder':
+            if profile is None or not isinstance(data, str) or not data.isdigit():
+                raise ValueError('Registered bot and valid order number required')
+            return self.registry.confirmed_missing_cancel_order(profile, data)
         if cmd == 'sendTransaction':
             return self._send(data, profile, request.get('__session_id', ''))
         if cmd not in READ_COMMANDS:

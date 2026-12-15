@@ -176,6 +176,44 @@ class AutoReconciliationTests(unittest.TestCase):
         self.assertEqual(registry.transaction(gid)['state'], 'closed_unknown')
         self.assertEqual(self.broker.transactions, [])
 
+    def test_missing_owned_cancel_target_resolves_after_two_snapshots(self):
+        profile = fixtures.profile()
+        number = 2024401056506762172
+        registry = self.engine.registry
+        new_id = registry.allocate(profile['bot_id'], '44', 'NEW_ORDER')
+        order = dict(order_num=number, trans_id=new_id, class_code=profile['class_code'],
+                     sec_code=profile['sec_code'], account=profile['account'],
+                     flags=1, qty=1, balance=1, price=99)
+        registry.on_order(order, {profile['bot_id']: profile})
+        registry.unverify(number)
+        gid, _ = self.seed(age=61, action='KILL_ORDER', order_num=str(number),
+            request=dict(ACTION='KILL_ORDER', CLASSCODE=profile['class_code'],
+                         SECCODE=profile['sec_code'], ORDER_KEY=str(number)))
+        client = self.connect(1, register=False)
+        args = profile['bot_id'], profile['class_code'], profile['sec_code'], profile['base_asset_code'], profile['account']
+        now = 0
+        self.engine.recovery_clock = lambda: now
+        self.assertEqual(client.RegisterBot(*args)['data']['unresolved_transactions'], 1)
+        self.assertEqual(len(registry.active(profile)), 1)
+        self.assertIs(client.GetConfirmedMissingCancelOrder(number)['data'], False)
+        now = 61
+        self.broker.orders[number] = order
+        self.assertEqual(client.RegisterBot(*args)['data']['unresolved_transactions'], 1)
+        del self.broker.orders[number]
+        now = 122
+        self.assertEqual(client.RegisterBot(*args)['data']['unresolved_transactions'], 1)
+        now = 183
+        self.assertEqual(client.RegisterBot(*args)['data']['reconciled_old_unknown'], [gid])
+        self.assertEqual(registry.active(profile), [])
+        self.assertEqual(registry.order(number), order)
+        self.assertEqual(registry.missing_orders(profile['bot_id']), [])
+        self.assertIs(client.GetConfirmedMissingCancelOrder(number)['data'], True)
+        registry.on_reply(dict(trans_id=gid, status=3, order_num=number))
+        self.assertIs(client.GetConfirmedMissingCancelOrder(number)['data'], True)
+        registry.on_order(order, {profile['bot_id']: profile})
+        self.assertIs(client.GetConfirmedMissingCancelOrder(number)['data'], False)
+        self.assertEqual(self.broker.transactions, [])
+
     def test_matching_active_quik_order_is_confirmed_not_closed_as_unknown(self):
         gid,p=self.seed()
         order=dict(order_num=123,trans_id=gid,class_code=p['class_code'],sec_code=p['sec_code'],

@@ -1178,9 +1178,24 @@ class BotTests(unittest.TestCase):
         client.GetOrders.return_value = {'data':[]}
         client.GetOrderByClassNumber.return_value = {'data':None}
         client.GetConfirmedUnfilledCancellation.return_value = {'data':None}
+        client.GetConfirmedMissingCancelOrder.return_value = {'data':False}
         with self.assertRaises(TransactionUncertain):
             bot.completed_grid_level(client)
         self.assertEqual(bot.grid_order_numbers,{'101'})
+
+    def test_confirmed_absent_cancel_target_is_no_longer_tracked_as_a_fill(self):
+        bot = self.bot
+        bot.base_price = 100
+        bot.grid_order_numbers.add('101')
+        client = Mock()
+        client.GetOrders.return_value = {'data': []}
+        client.GetOrderByClassNumber.return_value = {'data': None}
+        client.GetConfirmedUnfilledCancellation.return_value = {'data': None}
+        client.GetConfirmedMissingCancelOrder.return_value = {'data': True}
+        bot.verify_tracked_grid_orders(client)
+        self.assertIsNone(bot.completed_grid_level(client))
+        self.assertEqual(bot.grid_order_numbers, set())
+        self.assertEqual(bot.base_price, 100)
 
     def test_reconcile_adds_only_levels_allowed_by_position_and_existing_balance(self):
         bot=self.bot

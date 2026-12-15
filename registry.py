@@ -198,9 +198,9 @@ class Registry:
             self.changed.notify_all()
             return owner
 
-    def snapshot(self, data, profile, profiles, watermark):
+    def snapshot(self, data, profile, profiles, watermark, retain=()):
         with self.changed:
-            seen = {str(item['order_num']) for item in data}
+            seen = {str(item['order_num']) for item in data} | set(retain)
             stored = self.db.execute('SELECT * FROM orders WHERE active=1').fetchall()
             for row in stored:
                 if row['seq'] <= watermark and row['num'] not in seen and matches(json.loads(row['payload']), profile):
@@ -232,6 +232,31 @@ class Registry:
                 "SELECT gid, action, state FROM transactions WHERE bot=? "
                 "AND state IN ('created','sent','uncertain') ORDER BY gid LIMIT 5", (bot,))]
 
+    def pending_cancel_orders(self, profile):
+        """Only previously observed, owned orders qualify for missing-order recovery."""
+        with self.lock:
+            return {row['num'] for row in self.db.execute(
+                "SELECT o.num, o.payload FROM orders o JOIN transactions t ON o.num=t.order_num "
+                "WHERE o.bot=? AND t.bot=o.bot AND t.action='KILL_ORDER' "
+                "AND t.state IN ('created','sent','uncertain')", (profile['bot_id'],))
+                if matches(json.loads(row['payload']), profile)}
+
+    def confirmed_missing_cancel_order(self, profile, number):
+        """Return whether two broker snapshots retired this owned order."""
+        with self.lock:
+            if not self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                   "AND name='transaction_auto_snapshots'").fetchone():
+                return False
+            row = self.db.execute(
+                "SELECT o.payload, a.evidence_json FROM orders o JOIN transactions t ON o.num=t.order_num "
+                "JOIN transaction_auto_snapshots a ON a.gid=t.gid "
+                "WHERE o.num=? AND o.bot=? AND o.active=0 AND t.bot=o.bot "
+                "AND t.action='KILL_ORDER' ORDER BY t.gid DESC LIMIT 1",
+                (number, profile['bot_id'])).fetchone()
+            if row is None or not matches(json.loads(row['payload']), profile):
+                return False
+            return json.loads(row['evidence_json']).get('missing_cancel_order') == number
+
     def old_unknown_orders(self, bot):
         """Find pending submissions suitable for a broker snapshot."""
         with self.lock:
@@ -260,7 +285,13 @@ class Registry:
                         return False
             elif current['action'] == 'KILL_ORDER':
                 terminal = evidence.get('terminal_order')
-                if not terminal or str(terminal['order_num']) != current['order_num']:
+                number = current['order_num']
+                if terminal:
+                    if str(terminal['order_num']) != number:
+                        return False
+                elif (evidence.get('missing_cancel_order') != number
+                      or number not in self.pending_cancel_orders(evidence['profile'])
+                      or any(str(order['order_num']) == number for order in evidence['active_orders'])):
                     return False
             else:
                 return False
@@ -289,6 +320,12 @@ class Registry:
                     "WHERE gid=? AND bot=? AND state=?", (current['gid'], current['bot'], current['state'])).rowcount
                 if count != 1:
                     raise ValueError('Transaction changed during automatic reconciliation')
+                if current['action'] == 'KILL_ORDER' and evidence.get('missing_cancel_order'):
+                    # Preserve the last known payload. Absence establishes no fill or cancellation status.
+                    self.db.execute('UPDATE orders SET active=0 WHERE num=? AND bot=?', (number, current['bot']))
+                    self.db.execute("UPDATE transactions SET visibility_checked=1 WHERE order_num=? "
+                                    "AND bot=? AND action='NEW_ORDER' AND state='accepted'",
+                                    (number, current['bot']))
                 self.db.commit()
                 self.changed.notify_all()
             except BaseException:
