@@ -193,17 +193,12 @@ class AutoReconciliationTests(unittest.TestCase):
         args = profile['bot_id'], profile['class_code'], profile['sec_code'], profile['base_asset_code'], profile['account']
         now = 0
         self.engine.recovery_clock = lambda: now
-        with self.assertLogs('netdca.gateway', level='INFO') as logs:
-            self.assertEqual(client.RegisterBot(*args)['data']['unresolved_transactions'], 1)
-        self.assertTrue(any(f'gid={gid} waiting: first snapshot saved' in line for line in logs.output))
+        self.assertEqual(client.RegisterBot(*args)['data']['unresolved_transactions'], 1)
         self.assertEqual(len(registry.active(profile)), 1)
         self.assertIs(client.GetConfirmedMissingCancelOrder(number)['data'], False)
         now = 61
         self.broker.orders[number] = order
-        with self.assertLogs('netdca.gateway', level='INFO') as logs:
-            self.assertEqual(client.RegisterBot(*args)['data']['unresolved_transactions'], 1)
-        self.assertTrue(any(f'gid={gid} order={number} waiting: QUIK still lists the order as active' in line
-                            for line in logs.output))
+        self.assertEqual(client.RegisterBot(*args)['data']['unresolved_transactions'], 1)
         del self.broker.orders[number]
         now = 122
         self.assertEqual(client.RegisterBot(*args)['data']['unresolved_transactions'], 1)
@@ -217,34 +212,6 @@ class AutoReconciliationTests(unittest.TestCase):
         self.assertIs(client.GetConfirmedMissingCancelOrder(number)['data'], True)
         registry.on_order(order, {profile['bot_id']: profile})
         self.assertIs(client.GetConfirmedMissingCancelOrder(number)['data'], False)
-        self.assertEqual(self.broker.transactions, [])
-
-    def test_missing_cancel_target_uses_exact_broker_registration_reply(self):
-        profile = fixtures.profile()
-        number = 2043822924388926957
-        registry = self.engine.registry
-        new_id = registry.allocate(profile['bot_id'], '44', 'NEW_ORDER')
-        registry.on_reply(dict(trans_id=new_id, status=3, order_num=number,
-                               class_code=profile['class_code'], sec_code=profile['sec_code'],
-                               account=profile['account']))
-        self.assertIsNone(registry.order(number))
-        gid, _ = self.seed(age=61, action='KILL_ORDER', order_num=str(number),
-            request=dict(ACTION='KILL_ORDER', CLASSCODE=profile['class_code'],
-                         SECCODE=profile['sec_code'], ORDER_KEY=str(number)))
-        original_call = self.broker.call
-
-        def response(request, client, handler):
-            if request['cmd'] == 'getFuturesClientHoldings':
-                # Another instrument on the account does not make this bot's position ambiguous.
-                return [dict(sec_code='LEG_1', trdaccid='DEMO', totalnet=2)] + [
-                    dict(sec_code='LEG_2', trdaccid='DEMO', totalnet=value) for value in (0, 1)]
-            return original_call(request, client, handler)
-
-        self.broker.call = response
-        client, registration = self.register(profile)
-        self.assertEqual(registration['reconciled_old_unknown'], [gid])
-        self.assertEqual(registration['unresolved_transactions'], 0)
-        self.assertIs(client.GetConfirmedMissingCancelOrder(number)['data'], True)
         self.assertEqual(self.broker.transactions, [])
 
     def test_matching_active_quik_order_is_confirmed_not_closed_as_unknown(self):

@@ -1013,11 +1013,7 @@ if __name__ == "__main__":
                 else:
                     wait_status = f"Ожидание возврата цены к {base_price} для построения сетки"
                 if wait_status != last_wait_status:
-                    details = ''
-                    if wait_status.startswith('Ожидание возврата цены'):
-                        details = (f' (цена {current_price}, '
-                                   f'канал [{base_price - GRID_STEP}; {base_price + GRID_STEP}], позиция {cur_pos})')
-                    print(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} {wait_status}{details}...")
+                    print(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} {wait_status}...")
                     last_wait_status = wait_status
                     wait_printed = True
                 current_price = get_current_price(qp)

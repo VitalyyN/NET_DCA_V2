@@ -233,28 +233,13 @@ class Registry:
                 "AND state IN ('created','sent','uncertain') ORDER BY gid LIMIT 5", (bot,))]
 
     def pending_cancel_orders(self, profile):
-        """Find pending cancellations with verified target ownership and identity."""
+        """Only previously observed, owned orders qualify for missing-order recovery."""
         with self.lock:
-            return {row['order_num'] for row in self.db.execute(
-                "SELECT DISTINCT order_num FROM transactions WHERE bot=? AND action='KILL_ORDER' "
-                "AND state IN ('created','sent','uncertain') AND order_num IS NOT NULL", (profile['bot_id'],))
-                if self.has_verified_order_identity(profile, row['order_num'])}
-
-    def has_verified_order_identity(self, profile, number):
-        with self.lock:
-            order = self.db.execute('SELECT bot,payload FROM orders WHERE num=?', (number,)).fetchone()
-            if order is not None:
-                return order['bot'] == profile['bot_id'] and matches(json.loads(order['payload']), profile)
-            # The broker can acknowledge a new order before its OnOrder record is seen.
-            rows = self.db.execute("SELECT reply FROM transactions WHERE order_num=? AND bot=? "
-                                   "AND action='NEW_ORDER' AND state='accepted'",
-                                   (number, profile['bot_id']))
-            for row in rows:
-                reply = json.loads(row['reply']) if row['reply'] else None
-                if (isinstance(reply, dict) and reply.get('status') == 3
-                        and str(reply.get('order_num')) == number and matches(reply, profile)):
-                    return True
-            return False
+            return {row['num'] for row in self.db.execute(
+                "SELECT o.num, o.payload FROM orders o JOIN transactions t ON o.num=t.order_num "
+                "WHERE o.bot=? AND t.bot=o.bot AND t.action='KILL_ORDER' "
+                "AND t.state IN ('created','sent','uncertain')", (profile['bot_id'],))
+                if matches(json.loads(row['payload']), profile)}
 
     def confirmed_missing_cancel_order(self, profile, number):
         """Return whether two broker snapshots retired this owned order."""
@@ -263,12 +248,12 @@ class Registry:
                                    "AND name='transaction_auto_snapshots'").fetchone():
                 return False
             row = self.db.execute(
-                "SELECT a.evidence_json FROM transactions t JOIN transaction_auto_snapshots a ON a.gid=t.gid "
-                "WHERE t.order_num=? AND t.bot=? AND t.action='KILL_ORDER' "
-                "AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.num=t.order_num AND o.active=1) "
-                "ORDER BY t.gid DESC LIMIT 1",
+                "SELECT o.payload, a.evidence_json FROM orders o JOIN transactions t ON o.num=t.order_num "
+                "JOIN transaction_auto_snapshots a ON a.gid=t.gid "
+                "WHERE o.num=? AND o.bot=? AND o.active=0 AND t.bot=o.bot "
+                "AND t.action='KILL_ORDER' ORDER BY t.gid DESC LIMIT 1",
                 (number, profile['bot_id'])).fetchone()
-            if row is None or not self.has_verified_order_identity(profile, number):
+            if row is None or not matches(json.loads(row['payload']), profile):
                 return False
             return json.loads(row['evidence_json']).get('missing_cancel_order') == number
 

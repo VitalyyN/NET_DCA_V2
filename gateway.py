@@ -268,15 +268,12 @@ class Engine:
                 elif str(request.get('ORDER_KEY')) != row['order_num']:
                     continue
             except (KeyError, TypeError, ValueError, OverflowError):
-                LOGGER.info('TX_RECONCILE gid=%s waiting: original transaction request is not usable', row['gid'])
                 continue  # Legacy or malformed intent needs individual reconciliation.
             if self._call('isConnected')['data'] != 1:
-                LOGGER.info('TX_RECONCILE gid=%s waiting: QUIK server disconnected', row['gid'])
                 return reconciled
             accounts = self._call('getTradeAccounts')['data']
             if profile['account'] not in {item.get('trdaccid', item.get('account'))
                                            for item in accounts if isinstance(item, dict)}:
-                LOGGER.info('TX_RECONCILE gid=%s waiting: account missing in QUIK', row['gid'])
                 return reconciled
             target = dict(profile, class_code=request['CLASSCODE'], sec_code=request['SECCODE'])
             with self.event_lock:
@@ -298,7 +295,6 @@ class Engine:
                     blocked = True
                     break
             if blocked:
-                LOGGER.info('TX_RECONCILE gid=%s waiting: an active order could not be verified', row['gid'])
                 continue
             terminal_order = None
             if is_new:
@@ -318,44 +314,32 @@ class Engine:
                     continue  # Any nonempty lookup blocks closure without a confirmed outcome.
             else:
                 number = row['order_num']
-                if not self.registry.has_verified_order_identity(target, number):
-                    LOGGER.info('TX_RECONCILE gid=%s order=%s waiting: order ownership or identity unverified',
-                                row['gid'], number)
-                    continue
-                if any(str(item['order_num']) == number for item in active):
-                    LOGGER.info('TX_RECONCILE gid=%s order=%s waiting: QUIK still lists the order as active',
-                                row['gid'], number)
+                if (any(str(item['order_num']) == number for item in active)
+                        or self.registry.owner(number) != profile['bot_id']):
                     continue
                 value = self._call('get_order_by_number', f"{target['class_code']}|{number}")['data']
                 if value is None:
                     if number not in self.registry.pending_cancel_orders(target):
-                        LOGGER.info('TX_RECONCILE gid=%s order=%s waiting: missing order has no matching local record',
-                                    row['gid'], number)
                         continue
                 elif not (isinstance(value, dict) and str(value.get('order_num')) == number
                         and matches(value, target) and self._valid_recovery_order(value)
                         and not int(value['flags']) & 1):
-                    LOGGER.info('TX_RECONCILE gid=%s order=%s waiting: lookup did not confirm an inactive order',
-                                row['gid'], number)
                     continue
                 terminal_order = value
             holdings = self._call('getFuturesClientHoldings')['data']
             positions = [item for item in holdings if isinstance(item, dict)
                          and item.get('trdaccid', item.get('account')) == profile['account']]
+            codes = set()
             try:
-                working_leg_count = 0
                 for item in positions:
-                    if item.get('sec_code', item.get('seccode')) != target['base_asset_code']:
-                        continue
-                    working_leg_count += 1
+                    code = item.get('sec_code', item.get('seccode'))
                     value = float(item['totalnet'])
-                    if working_leg_count > 1 or not math.isfinite(value) or value != int(value):
+                    if not code or code in codes or not math.isfinite(value) or value != int(value):
                         raise ValueError('invalid or ambiguous position')
+                    codes.add(code)
             except (KeyError, TypeError, ValueError, OverflowError):
-                LOGGER.info('TX_RECONCILE gid=%s waiting: invalid or ambiguous position in QUIK', row['gid'])
                 continue
             if self._call('isConnected')['data'] != 1:
-                LOGGER.info('TX_RECONCILE gid=%s waiting: QUIK server disconnected during snapshot', row['gid'])
                 return reconciled
             evidence = dict(profile=target, active_orders=active, account_positions=positions,
                             quik_connected=True, outcome='unknown')
@@ -365,7 +349,6 @@ class Engine:
                 evidence['missing_cancel_order'] = row['order_num']
             with self.event_lock:
                 if self.reconcile_generation != generation or self.registry.sequence != watermark:
-                    LOGGER.info('TX_RECONCILE gid=%s waiting: broker events arrived during snapshot', row['gid'])
                     continue
                 if not self._confirm_recovery_snapshot(row, evidence, previous_snapshots, current_snapshots):
                     continue
@@ -376,8 +359,6 @@ class Engine:
                 reconciled.append(row['gid'])
                 LOGGER.warning('Transaction reconciled from current QUIK snapshot: bot=%s gid=%s; '
                                'broker outcome remains unknown', profile['bot_id'], row['gid'])
-            else:
-                LOGGER.info('TX_RECONCILE gid=%s waiting: registry did not accept the snapshot', row['gid'])
         return reconciled
 
     def _confirm_recovery_snapshot(self, row, evidence, previous, current):
@@ -397,13 +378,9 @@ class Engine:
         earlier = previous.get(gid)
         if earlier is None or earlier[0] != signature:
             current[gid] = (signature, observed_at)
-            LOGGER.info('TX_RECONCILE gid=%s waiting: %s snapshot saved, need a matching snapshot after %s seconds',
-                        gid, 'changed' if earlier else 'first', OLD_UNKNOWN_SECONDS)
             return False
         current[gid] = earlier
         if observed_at - earlier[1] < OLD_UNKNOWN_SECONDS:
-            LOGGER.info('TX_RECONCILE gid=%s waiting: matching snapshot arrived before %s seconds',
-                        gid, OLD_UNKNOWN_SECONDS)
             return False
         evidence['confirmation_interval_seconds'] = observed_at - earlier[1]
         return True
