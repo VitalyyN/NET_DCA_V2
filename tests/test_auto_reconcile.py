@@ -36,22 +36,31 @@ class AutoReconciliationTests(unittest.TestCase):
     cleanup = fixtures.GatewayTests.cleanup
     connect = fixtures.GatewayTests.connect
 
-    def seed(self, *, bot='bot_1', age=2*86400, action='NEW_ORDER', request=None):
+    def seed(self, *, bot='bot_1', age=2*86400, action='NEW_ORDER', request=None,
+             state='uncertain', order_num=None):
         p=fixtures.profile(1 if bot=='bot_1' else 2)
         if request is None:
             request=dict(ACTION=action,CLASSCODE=p['class_code'],SECCODE=p['sec_code'],
                          ACCOUNT=p['account'],OPERATION='B',PRICE='99',QUANTITY='1',TYPE='L')
-        gid=self.engine.registry.allocate(bot,'45',action,session='old',request=request)
-        self.engine.registry.mark(gid,'uncertain')
+        gid=self.engine.registry.allocate(bot,'45',action,order_num=order_num,session='old',request=request)
+        if state != 'created':
+            self.engine.registry.mark(gid,state)
         with self.engine.registry.lock:
             self.engine.registry.db.execute('UPDATE transactions SET created=? WHERE gid=?',(time.time()-age,gid))
             self.engine.registry.db.commit()
         return gid,p
 
+    def register_twice(self, client, p):
+        args = p['bot_id'], p['class_code'], p['sec_code'], p['base_asset_code'], p['account']
+        self.engine.recovery_clock = lambda: 0
+        client.RegisterBot(*args)
+        self.engine.recovery_clock = lambda: 61
+        return client.RegisterBot(*args)['data']
+
     def register(self, p=None):
-        p=p or fixtures.profile()
-        client=self.connect(1,register=False)
-        result=client.RegisterBot(p['bot_id'],p['class_code'],p['sec_code'],p['base_asset_code'],p['account'])['data']
+        p = p or fixtures.profile()
+        client = self.connect(1, register=False)
+        result = self.register_twice(client, p)
         return client,result
 
     def test_old_unknown_resolves_after_read_only_reconciliation_with_audit_and_backup(self):
@@ -95,6 +104,78 @@ class AutoReconciliationTests(unittest.TestCase):
         self.assertEqual(self.engine.registry.transaction(gid)['state'], 'closed_unknown')
         self.assertEqual(self.broker.transactions, [])
 
+    def test_waits_for_two_matching_broker_snapshots(self):
+        gid, profile = self.seed(age=61, state='sent')
+        client = self.connect(1, register=False)
+        args = profile['bot_id'], profile['class_code'], profile['sec_code'], profile['base_asset_code'], profile['account']
+        original_call = self.broker.call
+        now, position = 0, 0
+
+        def response(request, client, handler):
+            if request['cmd'] == 'getFuturesClientHoldings':
+                return [dict(sec_code='LEG_1', trdaccid='DEMO', totalnet=position)]
+            return original_call(request, client, handler)
+
+        self.broker.call = response
+        self.engine.recovery_clock = lambda: now
+        self.assertEqual(client.RegisterBot(*args)['data']['unresolved_transactions'], 1)
+        now = 5
+        self.assertEqual(client.RegisterBot(*args)['data']['unresolved_transactions'], 1)
+        now, position = 61, 2
+        self.assertEqual(client.RegisterBot(*args)['data']['unresolved_transactions'], 1)
+        self.assertEqual(self.engine.registry.transaction(gid)['state'], 'sent')
+        now = 122
+        result = client.RegisterBot(*args)['data']
+        self.assertEqual(result['reconciled_old_unknown'], [gid])
+        self.assertEqual(self.broker.transactions, [])
+        stored = self.engine.registry.db.execute(
+            'SELECT evidence_json FROM transaction_auto_snapshots WHERE gid=?', (gid,)).fetchone()
+        evidence = json.loads(stored[0])
+        self.assertEqual(evidence['account_positions'][0]['totalnet'], 2)
+        self.assertEqual(evidence['confirmation_interval_seconds'], 61)
+
+    def test_interrupted_submission_is_reconciled_without_wait_transaction(self):
+        created, p1 = self.seed(age=61, state='created')
+        sent, p2 = self.seed(bot='bot_2', age=61, state='sent')
+        for gid, profile, slot in ((created, p1, 1), (sent, p2, 2)):
+            client = self.connect(slot, register=False)
+            registration = self.register_twice(client, profile)
+            self.assertEqual(registration['unresolved_transactions'], 0)
+            self.assertEqual(registration['reconciled_old_unknown'], [gid])
+            self.assertEqual(self.engine.registry.transaction(gid)['state'], 'closed_unknown')
+        self.assertEqual(self.broker.transactions, [])
+
+    def test_filled_submission_is_found_by_id_outside_active_orders(self):
+        gid, profile = self.seed(age=61, state='sent')
+        self.broker.orders[123] = dict(order_num=123, trans_id=gid, class_code=profile['class_code'],
+            sec_code=profile['sec_code'], account=profile['account'], flags=24, qty=1, balance=0, price=99)
+        _, registration = self.register(profile)
+        self.assertEqual(registration['unresolved_transactions'], 0)
+        self.assertEqual(registration['reconciled_old_unknown'], [])
+        self.assertEqual(self.engine.registry.transaction(gid)['state'], 'accepted')
+        self.assertEqual(self.engine.registry.order(123)['balance'], 0)
+        self.assertEqual(self.broker.transactions, [])
+
+    def test_interrupted_cancellation_requires_exact_terminal_order(self):
+        p = fixtures.profile()
+        gid, _ = self.seed(age=61, action='KILL_ORDER', state='sent', order_num='123',
+            request=dict(ACTION='KILL_ORDER', CLASSCODE=p['class_code'], SECCODE=p['sec_code'],
+                         ORDER_KEY='123'))
+        registry = self.engine.registry
+        original_gid = registry.allocate(p['bot_id'], '44', 'NEW_ORDER')
+        order = dict(order_num=123, trans_id=original_gid, class_code=p['class_code'],
+                     sec_code=p['sec_code'], account=p['account'], flags=1, qty=1, balance=1, price=99)
+        registry.on_order(order, {p['bot_id']: p})
+        self.broker.orders[123] = order
+        client, registration = self.register(p)
+        self.assertEqual(registration['unresolved_transactions'], 1)
+        self.broker.orders[123] = dict(order, flags=26)
+        registration = self.register_twice(client, p)
+        self.assertEqual(registration['unresolved_transactions'], 0)
+        self.assertEqual(registration['reconciled_old_unknown'], [gid])
+        self.assertEqual(registry.transaction(gid)['state'], 'closed_unknown')
+        self.assertEqual(self.broker.transactions, [])
+
     def test_matching_active_quik_order_is_confirmed_not_closed_as_unknown(self):
         gid,p=self.seed()
         order=dict(order_num=123,trans_id=gid,class_code=p['class_code'],sec_code=p['sec_code'],
@@ -134,7 +215,12 @@ class AutoReconciliationTests(unittest.TestCase):
         client=self.connect(1)
         gid,_=self.seed()
         p=fixtures.profile(1);p.update(sec_code='SPREAD_3',base_asset_code='LEG_3')
-        result=client.RegisterBot(p['bot_id'],p['class_code'],p['sec_code'],p['base_asset_code'],p['account'])['data']
+        args = p['bot_id'], p['class_code'], p['sec_code'], p['base_asset_code'], p['account']
+        self.engine.recovery_clock = lambda: 0
+        with self.assertRaises(RemoteError):
+            client.RegisterBot(*args)
+        self.engine.recovery_clock = lambda: 61
+        result = client.RegisterBot(*args)['data']
         self.assertEqual(result['reconciled_old_unknown'],[gid])
         self.assertEqual(self.engine.profiles['bot_1']['sec_code'],'SPREAD_3')
         self.assertEqual(self.broker.transactions,[])
@@ -146,7 +232,7 @@ class AutoReconciliationTests(unittest.TestCase):
         self.assertEqual(result1['reconciled_old_unknown'],[gid1])
         self.assertEqual(self.engine.registry.transaction(gid2)['state'],'uncertain')
         second=self.connect(2,register=False)
-        result2=second.RegisterBot(p2['bot_id'],p2['class_code'],p2['sec_code'],p2['base_asset_code'],p2['account'])['data']
+        result2 = self.register_twice(second, p2)
         self.assertEqual(result2['reconciled_old_unknown'],[gid2])
         self.assertEqual(self.engine.registry.transaction(gid1)['state'],'closed_unknown')
         self.assertEqual(self.engine.registry.transaction(gid2)['state'],'closed_unknown')

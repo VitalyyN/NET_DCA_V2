@@ -142,7 +142,8 @@ class Registry:
     def mark(self, gid, state, reply=None):
         with self.changed:
             current = self.transaction(gid)
-            if current and current['state'] not in ('accepted', 'rejected', 'closed_unknown'):
+            if (current and current['state'] not in ('accepted', 'rejected', 'closed_unknown')
+                    and not (state == 'sent' and current['state'] == 'uncertain')):
                 self.db.execute('UPDATE transactions SET state=?, reply=COALESCE(?,reply) WHERE gid=?',
                                 (state, json.dumps(reply) if reply else None, gid))
                 self.db.commit()
@@ -225,13 +226,20 @@ class Registry:
         with self.lock:
             return self.db.execute("SELECT COUNT(*) FROM transactions WHERE bot=? AND state IN ('created','sent','uncertain')", (bot,)).fetchone()[0]
 
-    def old_unknown_orders(self, bot, now=None):
-        """Find unconfirmed new orders after the reconciliation interval."""
-        now = time.time() if now is None else now
+    def pending_details(self, bot):
         with self.lock:
-            rows = self.db.execute("SELECT * FROM transactions WHERE bot=? AND action='NEW_ORDER' "
-                "AND state='uncertain' AND order_num IS NULL AND created<=? ORDER BY gid LIMIT 64",
-                (bot, now-OLD_UNKNOWN_SECONDS)).fetchall()
+            return [dict(row) for row in self.db.execute(
+                "SELECT gid, action, state FROM transactions WHERE bot=? "
+                "AND state IN ('created','sent','uncertain') ORDER BY gid LIMIT 5", (bot,))]
+
+    def old_unknown_orders(self, bot):
+        """Find pending submissions suitable for a broker snapshot."""
+        with self.lock:
+            rows = self.db.execute("SELECT * FROM transactions WHERE bot=? "
+                "AND state IN ('created','sent','uncertain') "
+                "AND ((action='NEW_ORDER' AND order_num IS NULL) OR "
+                "(action='KILL_ORDER' AND order_num IS NOT NULL)) ORDER BY gid LIMIT 64",
+                (bot,)).fetchall()
             return [dict(row) for row in rows]
 
     def close_old_unknown_after_snapshot(self, original, evidence, watermark, now=None):
@@ -241,14 +249,21 @@ class Registry:
             current = self.transaction(original['gid'])
             if current is None or dict(current) != original or self.sequence != watermark:
                 return False
-            if (current['state'] != 'uncertain' or current['action'] != 'NEW_ORDER'
-                    or current['order_num'] or now-current['created'] < OLD_UNKNOWN_SECONDS):
+            if (current['state'] not in ('created', 'sent', 'uncertain')
+                    or now-current['created'] < OLD_UNKNOWN_SECONDS):
                 return False
-            # A saved order is positive evidence; never mask it as unknown.
-            for order_row in self.db.execute('SELECT payload FROM orders'):
-                item = json.loads(order_row['payload'])
-                if str(item.get('trans_id')) == str(current['gid']) or str(item.get('trans_id_str')) == str(current['gid']):
+            if current['action'] == 'NEW_ORDER' and not current['order_num']:
+                # A saved order is positive evidence; never mask it as unknown.
+                for order_row in self.db.execute('SELECT payload FROM orders'):
+                    item = json.loads(order_row['payload'])
+                    if str(item.get('trans_id')) == str(current['gid']) or str(item.get('trans_id_str')) == str(current['gid']):
+                        return False
+            elif current['action'] == 'KILL_ORDER':
+                terminal = evidence.get('terminal_order')
+                if not terminal or str(terminal['order_num']) != current['order_num']:
                     return False
+            else:
+                return False
             folder = self.path.parent / 'recovery'
             folder.mkdir(parents=True, exist_ok=True)
             backup = folder / f'gateway_before_auto_{current["gid"]}_{uuid.uuid4().hex}.sqlite3'
@@ -271,7 +286,7 @@ class Registry:
                 self.db.execute('INSERT INTO transaction_auto_snapshots VALUES (?,?)',
                     (current['gid'], json.dumps(evidence, ensure_ascii=False)))
                 count = self.db.execute("UPDATE transactions SET state='closed_unknown' "
-                    "WHERE gid=? AND bot=? AND state='uncertain'", (current['gid'], current['bot'])).rowcount
+                    "WHERE gid=? AND bot=? AND state=?", (current['gid'], current['bot'], current['state'])).rowcount
                 if count != 1:
                     raise ValueError('Transaction changed during automatic reconciliation')
                 self.db.commit()

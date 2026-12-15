@@ -112,6 +112,12 @@ class Broker:
                         and order['sec_code'] == data['sec_code']
                         and order['account'] == data['account']
                         and order['flags'] & 1]
+        if cmd == 'getOrder_by_ID':
+            cls, sec, gid = data.split('|')
+            with self.lock:
+                return next((copy.deepcopy(order) for order in self.orders.values()
+                             if order['class_code'] == cls and order['sec_code'] == sec
+                             and str(order.get('trans_id')) == gid), None)
         if cmd == 'sendTransaction':
             with self.lock:
                 self.transactions.append(copy.deepcopy(data))

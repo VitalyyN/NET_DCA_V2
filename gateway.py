@@ -17,7 +17,7 @@ import uuid
 import sys
 
 from QuikPy import QuikPy
-from registry import Registry, matches
+from registry import OLD_UNKNOWN_SECONDS, Registry, matches
 from transport import (BridgeDisconnected, JsonLineSocket, RemoteError,
                        TransactionUncertain, close_socket, encode_frame,
                        REQUEST_WAIT_SECONDS, REGISTRATION_WAIT_SECONDS)
@@ -82,6 +82,8 @@ class Engine:
         self.stopped = threading.Event()
         self.request_id = 0
         self.last_snapshot = {}
+        self.recovery_snapshots = {}
+        self.recovery_clock = time.monotonic
         self.last_metrics = 0
         self.last_log_cleanup = 0
         self.pending_trades = deque(maxlen=256)
@@ -98,6 +100,7 @@ class Engine:
     def _connect(self):
         if self.client and self.client.connected:
             return
+        self.recovery_snapshots.clear()
         if self.client:
             self.client.CloseConnectionAndThread()
         self.client = self.client_factory(
@@ -236,16 +239,25 @@ class Engine:
     def reconcile_old_unknown_orders(self, profile):
         """Reconcile unknown submissions using current QUIK orders and positions."""
         reconciled = []
-        for row in self.registry.old_unknown_orders(profile['bot_id']):
+        bot_id = profile['bot_id']
+        previous_snapshots = self.recovery_snapshots.pop(bot_id, {})
+        current_snapshots = {}
+        self.recovery_snapshots[bot_id] = current_snapshots
+        for row in self.registry.old_unknown_orders(bot_id):
+            is_new = row['action'] == 'NEW_ORDER'
             try:
                 request = json.loads(row['request'])
-                if (not isinstance(request, dict) or request.get('ACTION') != 'NEW_ORDER'
+                if (not isinstance(request, dict) or request.get('ACTION') != row['action']
                         or str(request.get('TRANS_ID')) != str(row['gid'])
-                        or request.get('ACCOUNT') != profile['account']
-                        or request.get('TYPE') != 'L' or request.get('OPERATION') not in ('B', 'S')
-                        or int(request['QUANTITY']) <= 0 or not math.isfinite(float(request['PRICE']))
                         or not isinstance(request.get('CLASSCODE'), str) or not request['CLASSCODE']
                         or not isinstance(request.get('SECCODE'), str) or not request['SECCODE']):
+                    continue
+                if is_new:
+                    if (request.get('ACCOUNT') != profile['account']
+                            or request.get('TYPE') != 'L' or request.get('OPERATION') not in ('B', 'S')
+                            or int(request['QUANTITY']) <= 0 or not math.isfinite(float(request['PRICE']))):
+                        continue
+                elif str(request.get('ORDER_KEY')) != row['order_num']:
                     continue
             except (KeyError, TypeError, ValueError, OverflowError):
                 continue  # Legacy or malformed intent needs individual reconciliation.
@@ -269,16 +281,40 @@ class Engine:
                     break
                 number = item.get('order_num')
                 trans_id = item.get('trans_id', item.get('trans_id_str'))
-                try:
-                    is_active = bool(int(item['flags']) & 1)
-                except (KeyError, ValueError, TypeError, OverflowError):
-                    is_active = False
-                if (not is_active or not number or str(trans_id) in ('None', '', '0', str(row['gid']))
+                if (not self._valid_recovery_order(item) or not int(item['flags']) & 1
+                        or str(trans_id) in ('None', '', '0')
                         or self.registry.owner(number) != profile['bot_id']):
                     blocked = True
                     break
             if blocked:
                 continue
+            terminal_order = None
+            if is_new:
+                # The order may have filled before it appeared in an active snapshot.
+                value = self._call('getOrder_by_ID',
+                    f"{target['class_code']}|{target['sec_code']}|{row['gid']}")['data']
+                if value is not None:
+                    if (isinstance(value, dict) and matches(value, target)
+                            and str(value.get('trans_id', value.get('trans_id_str'))) == str(row['gid'])
+                            and self._valid_recovery_order(value)
+                            and self.registry.owner(value['order_num']) in (None, bot_id)):
+                        with self.event_lock:
+                            if self.reconcile_generation == generation:
+                                profiles = self._profiles()
+                                profiles[target['bot_id']] = target
+                                self.registry.on_order(dict(value, trans_id=row['gid']), profiles)
+                    continue  # Any nonempty lookup blocks closure without a confirmed outcome.
+            else:
+                number = row['order_num']
+                if (any(str(item['order_num']) == number for item in active)
+                        or self.registry.owner(number) != profile['bot_id']):
+                    continue
+                value = self._call('get_order_by_number', f"{target['class_code']}|{number}")['data']
+                if not (isinstance(value, dict) and str(value.get('order_num')) == number
+                        and matches(value, target) and self._valid_recovery_order(value)
+                        and not int(value['flags']) & 1):
+                    continue
+                terminal_order = value
             holdings = self._call('getFuturesClientHoldings')['data']
             positions = [item for item in holdings if isinstance(item, dict)
                          and item.get('trdaccid', item.get('account')) == profile['account']]
@@ -296,14 +332,56 @@ class Engine:
                 return reconciled
             evidence = dict(profile=target, active_orders=active, account_positions=positions,
                             quik_connected=True, outcome='unknown')
+            if terminal_order is not None:
+                evidence['terminal_order'] = terminal_order
             with self.event_lock:
-                closed = (self.reconcile_generation == generation and
-                          self.registry.close_old_unknown_after_snapshot(row, evidence, watermark))
+                if self.reconcile_generation != generation or self.registry.sequence != watermark:
+                    continue
+                if not self._confirm_recovery_snapshot(row, evidence, previous_snapshots, current_snapshots):
+                    continue
+                closed = self.registry.close_old_unknown_after_snapshot(row, evidence, watermark)
+                if closed and terminal_order is not None:
+                    self.registry.on_order(terminal_order, self._profiles())
             if closed:
                 reconciled.append(row['gid'])
                 LOGGER.warning('Transaction reconciled from current QUIK snapshot: bot=%s gid=%s; '
                                'broker outcome remains unknown', profile['bot_id'], row['gid'])
         return reconciled
+
+    def _confirm_recovery_snapshot(self, row, evidence, previous, current):
+        def order_state(order):
+            return (str(order['order_num']), str(order.get('trans_id', order.get('trans_id_str'))),
+                    int(order['flags']), str(order.get('price')), str(order.get('qty')), str(order.get('balance')))
+
+        leg = evidence['profile']['base_asset_code']
+        position = next((int(float(item['totalnet'])) for item in evidence['account_positions']
+                         if item.get('sec_code', item.get('seccode')) == leg), 0)
+        terminal = evidence.get('terminal_order')
+        signature = (leg, row['state'], row['request'], row['reply'], position,
+                     sorted(order_state(order) for order in evidence['active_orders']),
+                     order_state(terminal) if terminal else None)
+        gid = row['gid']
+        observed_at = self.recovery_clock()
+        earlier = previous.get(gid)
+        if earlier is None or earlier[0] != signature:
+            current[gid] = (signature, observed_at)
+            return False
+        current[gid] = earlier
+        if observed_at - earlier[1] < OLD_UNKNOWN_SECONDS:
+            return False
+        evidence['confirmation_interval_seconds'] = observed_at - earlier[1]
+        return True
+
+    @staticmethod
+    def _valid_recovery_order(order):
+        try:
+            flags = int(order['flags'])
+            qty, balance = float(order['qty']), float(order['balance'])
+            return (int(str(order['order_num'])) > 0 and flags >= 0
+                    and math.isfinite(qty) and 0 <= balance <= qty and qty > 0
+                    and (bool(flags & 3) or balance == 0))
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return False
 
     def _register(self, profile):
         required = ('bot_id', 'class_code', 'sec_code', 'base_asset_code', 'account')
@@ -370,9 +448,12 @@ class Engine:
         self.refresh_trades(profile)
         if self.registry.unresolved(profile['bot_id']):
             reconciled.extend(self.reconcile_old_unknown_orders(profile))
+        else:
+            self.recovery_snapshots.pop(profile['bot_id'], None)
         return dict(
             foreign_active_orders=len(self.registry.active(profile, owned=False)),
             unresolved_transactions=self.registry.unresolved(profile['bot_id']),
+            pending_transactions=self.registry.pending_details(profile['bot_id']),
             instrument=info, working_leg=leg, tick=tick, reconciled_old_unknown=reconciled)
 
     def _send(self, transaction, profile, session=""):
@@ -440,6 +521,7 @@ class Engine:
                     self.profiles.pop(profile['bot_id'], None)
                     self.retire_checks.pop(profile['bot_id'], None)
                 self.last_snapshot.pop(profile['bot_id'], None)
+                self.recovery_snapshots.pop(profile['bot_id'], None)
                 if self.client and self.client.connected:
                     self._call('set_event_filters', list(self._profiles().values()))
             return True

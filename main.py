@@ -808,10 +808,13 @@ def registration_ready(registration):
     from run_bot import validate_tick
     validate_tick(_settings, registration)
     if registration['foreign_active_orders'] or registration['unresolved_transactions']:
+        details = ', '.join(f'{item["gid"]} {item["action"]}/{item["state"]}'
+                            for item in registration.get('pending_transactions', []))
+        pending = f' ({details})' if details else ''
         raise RuntimeError(f'Торговля заблокирована: чужих заявок '
                            f'{registration["foreign_active_orders"]}, неопределённых транзакций '
-                           f'{registration["unresolved_transactions"]}. '
-                           'Выполняется сверка; при сохраняющейся неопределённости доступен recover_transaction.py.')
+                           f'{registration["unresolved_transactions"]}{pending}. '
+                           'Выполняется сверка с QUIK')
 
 
 def report_old_unknown_reconciliation(registration):
