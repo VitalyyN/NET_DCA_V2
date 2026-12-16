@@ -299,18 +299,9 @@ class Engine:
             terminal_order = None
             if is_new:
                 # The order may have filled before it appeared in an active snapshot.
-                value = self._call('getOrder_by_ID',
-                    f"{target['class_code']}|{target['sec_code']}|{row['gid']}")['data']
+                value = self._lookup_new_order(row, target)
                 if value is not None:
-                    if (isinstance(value, dict) and matches(value, target)
-                            and str(value.get('trans_id', value.get('trans_id_str'))) == str(row['gid'])
-                            and self._valid_recovery_order(value)
-                            and self.registry.owner(value['order_num']) in (None, bot_id)):
-                        with self.event_lock:
-                            if self.reconcile_generation == generation:
-                                profiles = self._profiles()
-                                profiles[target['bot_id']] = target
-                                self.registry.on_order(dict(value, trans_id=row['gid']), profiles)
+                    self._observe_new_order(row, target, value, generation)
                     continue  # Any nonempty lookup blocks closure without a confirmed outcome.
             else:
                 number = row['order_num']
@@ -360,6 +351,30 @@ class Engine:
                 LOGGER.warning('Transaction reconciled from current QUIK snapshot: bot=%s gid=%s; '
                                'broker outcome remains unknown', profile['bot_id'], row['gid'])
         return reconciled
+
+    def _lookup_new_order(self, transaction, profile):
+        return self._call('getOrder_by_ID',
+            f"{profile['class_code']}|{profile['sec_code']}|{transaction['gid']}")['data']
+
+    def _observe_new_order(self, transaction, profile, order, generation):
+        gid = transaction['gid']
+        bot_id = profile['bot_id']
+        if not (isinstance(order, dict) and matches(order, profile)
+                and str(order.get('trans_id', order.get('trans_id_str'))) == str(gid)
+                and self._valid_recovery_order(order)):
+            return False
+        with self.event_lock:
+            if (self.reconcile_generation != generation
+                    or self.registry.owner(order['order_num']) not in (None, bot_id)):
+                return False
+            current = self.registry.transaction(gid)
+            if (current['state'] in ('rejected', 'closed_unknown')
+                    or (current['order_num'] and current['order_num'] != str(order['order_num']))):
+                return False
+            profiles = self._profiles()
+            profiles[bot_id] = profile
+            self.registry.on_order(dict(order, trans_id=gid), profiles)
+            return self.registry.transaction(gid)['state'] == 'accepted'
 
     def _confirm_recovery_snapshot(self, row, evidence, previous, current):
         def order_state(order):
@@ -553,7 +568,22 @@ class Engine:
             if profile is None:
                 raise ValueError('Bot not registered')
             transaction = self.registry.client_transaction(profile['bot_id'],data['trans_id'],request.get('__session_id',''))
-            if transaction is None or transaction['state'] != 'accepted':
+            if transaction is None:
+                raise ValueError('Unknown transaction')
+            if request.get('__lookup_after_timeout') and transaction['state'] == 'uncertain':
+                if transaction['action'] != 'NEW_ORDER':
+                    return False
+                with self.event_lock:
+                    generation = self.reconcile_generation
+                order = self._lookup_new_order(transaction, profile)
+                found = self._observe_new_order(transaction, profile, order, generation)
+                if found:
+                    LOGGER.info('TX_CONFIRMED_FROM_QUIK gid=%s bot=%s order=%s after missing reply',
+                                transaction['gid'], profile['bot_id'], order['order_num'])
+                return found
+            if transaction['state'] != 'accepted':
+                if request.get('__lookup_after_timeout'):
+                    return False
                 raise ValueError('Transaction has not been accepted')
             if transaction['action'] == 'NEW_ORDER':
                 self.verify_order(transaction,profile)
@@ -724,19 +754,35 @@ class Session:
                         if self.profile is None:
                             raise ValueError('Bot not registered')
                         data = request['data']
-                        result = self.server.engine.registry.wait(
-                            self.profile['bot_id'], data['trans_id'], data.get('timeout', 8), self.session_id)
-                        transaction = self.server.engine.registry.client_transaction(
-                            self.profile['bot_id'],data['trans_id'],self.session_id)
+                        registry = self.server.engine.registry
+                        bot_id = self.profile['bot_id']
+                        client_id = data['trans_id']
+                        confirmation_error = None
+                        try:
+                            result = registry.wait(bot_id, client_id, data.get('timeout', 8), self.session_id)
+                        except TransactionUncertain as exc:
+                            confirmation_error = exc
+                        transaction = registry.client_transaction(bot_id, client_id, self.session_id)
                         if transaction['action'] == 'NEW_ORDER':
                             future = self.server.engine.submit(dict(cmd='GatewayVerifyTransaction',
-                                data=dict(trans_id=data['trans_id']),__session_id=self.session_id),self.profile)
+                                data=dict(trans_id=client_id), __session_id=self.session_id,
+                                __lookup_after_timeout=confirmation_error is not None), self.profile)
                             self.pending_future = future
                             try:
-                                future.result(timeout=12)
+                                verified = future.result(timeout=12)['data']
                             except FutureTimeout as exc:
                                 future.cancel()
                                 raise TransactionUncertain(dict(error='Order verification timed out; new orders blocked')) from exc
+                            except (RemoteError, ConnectionError, OSError):
+                                if confirmation_error is not None:
+                                    raise confirmation_error
+                                raise
+                            if confirmation_error is not None:
+                                if not verified and registry.transaction(transaction['gid'])['state'] != 'rejected':
+                                    raise confirmation_error
+                                result = registry.wait(bot_id, client_id, 0, self.session_id)
+                        elif confirmation_error is not None:
+                            raise confirmation_error
                         response = dict(cmd=request['cmd'], id=request.get('id'), data=result, t='')
                     else:
                         if request['cmd'] == 'GatewayRegisterBot':

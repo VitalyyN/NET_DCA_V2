@@ -351,7 +351,9 @@ class Registry:
                     LOGGER.warning('TX_CONFIRMATION_MISSING gid=%s bot=%s action=%s client_id=%s',
                                    row['gid'], row['bot'], row['action'], row['client_id'])
                     self.mark(row['gid'], 'uncertain')
-                    raise TransactionUncertain(dict(cmd='transaction_uncertain', error='Broker confirmation missing; transaction must not be replayed'))
+                    raise TransactionUncertain(dict(cmd='transaction_uncertain',
+                        error=f"Broker confirmation missing ({row['action']} {row['gid']}); "
+                              'transaction must not be replayed'))
                 self.changed.wait(remaining)
 
     def on_trade(self, data):

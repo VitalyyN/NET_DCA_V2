@@ -45,6 +45,7 @@ class Broker:
         self.delay = 0.04
         self.actual_account = None
         self.drop_order_events = False
+        self.drop_transaction_replies = False
         self.num = 100
         self.inflight = self.maximum_inflight = 0
         self.lock = threading.RLock()
@@ -149,9 +150,10 @@ class Broker:
                     with self.lock:
                         self.orders[num]['flags'] = 0
                         order['flags'] = 0
-                handler(dict(cmd='OnTransReply', data=dict(
-                    trans_id=gid, status=4 if reject else 3,
-                    order_num=0 if reject else num, result_msg='rejected' if reject else 'accepted')))
+                if not self.drop_transaction_replies:
+                    handler(dict(cmd='OnTransReply', data=dict(
+                        trans_id=gid, status=4 if reject else 3,
+                        order_num=0 if reject else num, result_msg='rejected' if reject else 'accepted')))
                 if not reject and not self.drop_order_events:
                     handler(dict(cmd='OnOrder', data=copy.deepcopy(order)))
 
@@ -586,6 +588,38 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(order['order_num'],1953477698907386301)
         self.assertEqual(len(client.GetOrders('FUTSPREAD','SPREAD_1')['data']),1)
         self.assertEqual(self.engine.registry.missing_orders('bot_1'),[])
+
+    def test_missing_new_order_callbacks_use_exact_order_from_quik(self):
+        client = self.connect()
+        self.broker.drop_transaction_replies = True
+        self.broker.drop_order_events = True
+        self.broker.num = 1953477698907386300
+        client.SendTransaction(self.transaction())
+        number = self.broker.num
+        # A fill can leave the order outside QUIK's active list before confirmation.
+        self.broker.orders[number].update(flags=0, balance=0)
+        reply = client.WaitTransaction(2, timeout=0.1)['data']
+        self.assertEqual(reply['order_num'], number)
+        self.assertEqual(client.GetOrders('FUTSPREAD', 'SPREAD_1')['data'], [])
+        self.assertEqual(self.engine.registry.unresolved('bot_1'), 0)
+        self.assertEqual(len(self.broker.transactions), 1)
+
+    def test_missing_new_order_callbacks_keep_waiting_without_matching_order(self):
+        client = self.connect()
+        self.broker.drop_transaction_replies = True
+        self.broker.drop_order_events = True
+        client.SendTransaction(self.transaction())
+        number = self.broker.num
+        self.broker.orders[number]['account'] = 'OTHER_ACCOUNT'
+        with self.assertRaisesRegex(TransactionUncertain, 'Broker confirmation missing'):
+            client.WaitTransaction(2, timeout=0.1)
+        self.broker.orders.clear()
+        with self.assertRaisesRegex(TransactionUncertain, 'Broker confirmation missing'):
+            client.WaitTransaction(2, timeout=0.1)
+        self.assertEqual(self.engine.registry.unresolved('bot_1'), 1)
+        with self.assertRaises(TransactionUncertain):
+            client.SendTransaction(self.transaction(trans_id=3))
+        self.assertEqual(len(self.broker.transactions), 1)
 
     def test_grid_stays_visible_and_replacement_cancels_all_old_orders(self):
         client = self.connect()
